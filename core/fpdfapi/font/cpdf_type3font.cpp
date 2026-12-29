@@ -203,3 +203,12 @@ FX_RECT CPDF_Type3Font::GetCharBBox(uint32_t charcode) {
   }
   return ret;
 }
+
+FX_RECT CPDF_Type3Font::GetTightCharBBox(uint32_t charcode) {
+  FX_RECT ret;
+  const CPDF_Type3Char* pChar = LoadChar(charcode);
+  if (pChar) {
+    ret = pChar->tight_bbox();
+  }
+  return ret;
+}

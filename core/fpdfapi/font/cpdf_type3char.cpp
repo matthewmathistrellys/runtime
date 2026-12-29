@@ -6,6 +6,7 @@
 
 #include "core/fpdfapi/font/cpdf_type3char.h"
 
+#include <algorithm>
 #include <utility>
 
 #include "core/fxcrt/fx_system.h"
@@ -71,15 +72,25 @@ void CPDF_Type3Char::Transform(CPDF_Font::FormIface* pForm,
                                const CFX_Matrix& matrix) {
   width_ = width_ * matrix.GetXUnit() + 0.5f;
 
+  CFX_FloatRect drawn_rect = pForm->CalcBoundingBox();
   CFX_FloatRect char_rect;
   if (bbox_.right <= bbox_.left || bbox_.bottom >= bbox_.top) {
-    char_rect = pForm->CalcBoundingBox();
+    char_rect = drawn_rect;
     TextUnitRectToGlyphUnitRect(&char_rect);
   } else {
     char_rect = CFX_FloatRect(bbox_);
   }
 
   bbox_ = matrix.TransformRect(char_rect).ToRoundedFxRect();
+  if (!drawn_rect.IsEmpty()) {
+    TextUnitRectToGlyphUnitRect(&drawn_rect);
+    tight_bbox_ = matrix.TransformRect(drawn_rect).ToRoundedFxRect();
+  } else {
+    // Whitespace / empty CharProc: keep a small baseline box along advance
+    // width instead of a lazy oversized d1 cache box (e.g. [-10 -10 10 10]).
+    // FX_RECT uses (left, top, right, bottom) where top > bottom in glyph space.
+    tight_bbox_ = FX_RECT(0, 200, std::max(0, width_), 0);
+  }
 }
 
 void CPDF_Type3Char::SetForm(std::unique_ptr<CPDF_Font::FormIface> pForm) {

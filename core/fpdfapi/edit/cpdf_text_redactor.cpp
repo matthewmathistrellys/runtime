@@ -19,6 +19,7 @@
 #include "core/fpdfapi/edit/cpdf_type3_redactor.h"
 #include "core/fpdfapi/font/cpdf_cidfont.h"
 #include "core/fpdfapi/font/cpdf_font.h"
+#include "core/fpdfapi/font/cpdf_type3font.h"
 #include "core/fpdfapi/page/cpdf_clippath.h"
 #include "core/fpdfapi/page/cpdf_form.h"
 #include "core/fpdfapi/page/cpdf_formobject.h"
@@ -224,7 +225,24 @@ CFX_FloatRect GlyphLocalBox(const CPDF_TextObject* to,
                             CPDF_Font* font,
                             uint32_t code,
                             const CPDF_TextObject::Item& it) {
-  FX_RECT r_font_units = font->GetCharBBox(code);
+  FX_RECT r_font_units = font->IsType3Font()
+                             ? font->AsType3Font()->GetTightCharBBox(code)
+                             : font->GetCharBBox(code);
+  // Fonts with empty glyph outlines (e.g. Tesseract / OCRmyPDF GlyphLessFont)
+  // or missing glyph indices return an empty bbox such as (0,0,0,0) or
+  // (-1,-1,-1,-1). Fall back to advance width and font ascent/descent so
+  // invisible OCR text cannot evade redaction boxes.
+  if (r_font_units.left >= r_font_units.right ||
+      r_font_units.bottom >= r_font_units.top) {
+    const int width = std::max(1, font->GetCharWidth(code));
+    int ascent = font->GetTypeAscent();
+    int descent = font->GetTypeDescent();
+    if (ascent <= descent) {
+      ascent = 1000;
+      descent = 0;
+    }
+    r_font_units = FX_RECT(0, ascent, width, descent);
+  }
   const float fs = to->GetFontSize();
 
   CFX_FloatRect glyph_box(
@@ -270,6 +288,9 @@ float AdvanceThousandths(const CPDF_TextObject* to,
   }
 
   const float fs = to->GetFontSize();
+  if (fs == 0.0f) {
+    return w_th;
+  }
 
   // Apply word space only for ASCII space in typical (non-special) cases.
   if (code == ' ') {
@@ -478,7 +499,8 @@ RedactOutcome RedactTextObjectMulti(CPDF_TextObject* to,
         // Infer kerning from the layout positions of consecutive kept
         // glyphs along the writing axis.
         const float delta_user = raw_pos - st.prev_glyph_pos;
-        const float delta_mth = delta_user * 1000.0f / fs;
+        const float delta_mth =
+            (fs != 0.0f) ? (delta_user * 1000.0f / fs) : 0.0f;
         const float nominal_advance_mth =
             AdvanceThousandths(to, font, st.prev_glyph_code);
         float kerning_mth = nominal_advance_mth - delta_mth;
@@ -596,6 +618,7 @@ RedactResult RedactHolder(CPDF_Page* page_for_cache,
 
     if (RedactClipTexts(po, regions, region_bboxes, to_page,
                         &result.type3_fonts)) {
+      po->SetDirty(true);
       mark_sanitizer.Record(po);
       result.changed = true;
     }

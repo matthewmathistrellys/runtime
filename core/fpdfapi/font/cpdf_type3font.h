@@ -32,6 +32,7 @@ class CPDF_Type3Font final : public CPDF_SimpleFont {
   void WillBeDestroyed() override;
   int GetCharWidth(uint32_t charcode) override;
   FX_RECT GetCharBBox(uint32_t charcode) override;
+  FX_RECT GetTightCharBBox(uint32_t charcode);
 
   void SetPageResources(CPDF_Dictionary* pResources) {
     page_resources_.Reset(pResources);

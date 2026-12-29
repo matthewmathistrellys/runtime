@@ -38,6 +38,7 @@ class CPDF_Type3Char {
   int width() const { return width_; }
   const CFX_Matrix& matrix() const { return image_matrix_; }
   const FX_RECT& bbox() const { return bbox_; }
+  const FX_RECT& tight_bbox() const { return tight_bbox_; }
 
   const CPDF_Font::FormIface* form() const { return form_.get(); }
   void SetForm(std::unique_ptr<CPDF_Font::FormIface> pForm);
@@ -49,6 +50,7 @@ class CPDF_Type3Char {
   int width_ = 0;
   CFX_Matrix image_matrix_;
   FX_RECT bbox_;
+  FX_RECT tight_bbox_;
 };
 
 #endif  // CORE_FPDFAPI_FONT_CPDF_TYPE3CHAR_H_

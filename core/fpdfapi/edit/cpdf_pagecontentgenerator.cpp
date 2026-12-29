@@ -418,53 +418,31 @@ bool IsPageResourceShared(CPDF_Document* doc,
   CHECK(page_dict);
   CHECK(resources_dict);
 
+  const std::set<uint32_t>& shared_objects =
+      doc->GetCachedObjectsWithMultipleReferences();
   const uint32_t resources_object_number = resources_dict->GetObjNum();
   if (resources_object_number) {
     // If `resources_dict` is not an inline object, then check to see if is a
     // shared object.
-    if (pdfium::Contains(GetObjectsWithMultipleReferences(doc),
-                         resources_object_number)) {
+    if (pdfium::Contains(shared_objects, resources_object_number)) {
       return true;
     }
+    const uint32_t page_objnum = page_dict->GetObjNum();
+    return page_objnum != 0 && pdfium::Contains(shared_objects, page_objnum);
   }
 
-  // The check above may not catch all cases. e.g. inline objects. Check all
-  // pages in the document to see if another page is using the same resources.
-  int page_dict_seen = 0;
-  int resources_dict_seen = 0;
-  for (int i = 0; i < doc->GetPageCount(); ++i) {
-    RetainPtr<CPDF_Dictionary> current_page_dict =
-        doc->GetMutablePageDictionary(i);
-    if (!current_page_dict) {
-      continue;
-    }
-
-    // Check to see if the current page's page dictionary is seen twice: Once
-    // for this page, and once for another. If the same page dictionary is in
-    // use twice, then the resource dictionary within must also be shared.
-    if (current_page_dict == page_dict) {
-      ++page_dict_seen;
-      if (page_dict_seen == 2) {
-        return true;
-      }
-    }
-
-    // Similar check as above, for the current page's resource dictionary.
-    auto page =
-        pdfium::MakeRetain<CPDF_Page>(doc, std::move(current_page_dict));
-    if (resources_dict == page->GetMutableResources()) {
-      ++resources_dict_seen;
-      if (resources_dict_seen == 2) {
-        return true;
-      }
-    }
+  // Inline resources dictionary: if not stored directly on `page_dict`
+  // (e.g. inherited from a /Pages ancestor), treat as shared so it is cloned.
+  if (page_dict->GetDictFor("Resources").Get() != resources_dict.Get()) {
+    return true;
   }
-
-  return false;
+  const uint32_t page_objnum = page_dict->GetObjNum();
+  return page_objnum != 0 && pdfium::Contains(shared_objects, page_objnum);
 }
 
 void CloneResourcesDictEntries(CPDF_Document* doc,
-                               RetainPtr<CPDF_Dictionary> resources_dict) {
+                               RetainPtr<CPDF_Dictionary> resources_dict,
+                               bool force_clone_all) {
   struct KeyAndObject {
     ByteString key;
     RetainPtr<const CPDF_Object> object;
@@ -494,14 +472,16 @@ void CloneResourcesDictEntries(CPDF_Document* doc,
     return;
   }
 
-  std::set<uint32_t> shared_objects = GetObjectsWithMultipleReferences(doc);
-  if (shared_objects.empty()) {
+  const std::set<uint32_t>& shared_objects =
+      doc->GetCachedObjectsWithMultipleReferences();
+  if (!force_clone_all && shared_objects.empty()) {
     return;
   }
 
   // Must modify `resources_dict` after `locker` goes out of scope.
   for (const auto& entry : entries_to_maybe_clone) {
-    if (pdfium::Contains(shared_objects, entry.object->GetObjNum())) {
+    if (force_clone_all ||
+        pdfium::Contains(shared_objects, entry.object->GetObjNum())) {
       const uint32_t clone_object_number =
           doc->AddIndirectObject(entry.object->Clone());
       resources_dict->SetNewFor<CPDF_Reference>(entry.key, doc,
@@ -785,6 +765,7 @@ void CPDF_PageContentGenerator::UpdateResourcesDict(bool regenerated_all_streams
   }
 
   // Do not modify shared resource dictionaries. Give this page its own copy.
+  bool cloned_resources = false;
   if (IsPageResourceShared(document_, obj_holder_->GetDict(), resources)) {
     resources = pdfium::WrapRetain(resources->Clone()->AsMutableDictionary());
     const uint32_t clone_object_number =
@@ -792,11 +773,13 @@ void CPDF_PageContentGenerator::UpdateResourcesDict(bool regenerated_all_streams
     obj_holder_->SetResources(resources);
     obj_holder_->GetMutableDict()->SetNewFor<CPDF_Reference>(
         pdfium::page_object::kResources, document_, clone_object_number);
+    cloned_resources = true;
   }
 
   // Even though `resources` itself is not shared, its dictionary entries may be
-  // shared. Checked for that and clone those as well.
-  CloneResourcesDictEntries(document_, resources);
+  // shared. When `resources` was just shallow-cloned from a shared dictionary,
+  // all of its indirect sub-dictionaries are now shared and must be cloned too.
+  CloneResourcesDictEntries(document_, resources, cloned_resources);
 
   // EmbedPDF(redaction): objects the content is to draw instead of others - a
   // soft mask or a tiling pattern whose own content changed - under the same
@@ -1306,7 +1289,7 @@ void CPDF_PageContentGenerator::ProcessForm(fxcrt::ostringstream* buf,
     RetainPtr<const CPDF_Stream> stream = form_xobject->GetStream();
     CPDF_Document* document = form_xobject->GetDocument();
     if (stream && stream->GetObjNum() && document &&
-        pdfium::Contains(GetObjectsWithMultipleReferences(document),
+        pdfium::Contains(document->GetCachedObjectsWithMultipleReferences(),
                          stream->GetObjNum())) {
       form_xobject->CloneBackingStreamForWrite();
     }

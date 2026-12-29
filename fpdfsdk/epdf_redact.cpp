@@ -7,12 +7,16 @@
 #include <array>
 #include <cstdint>
 #include <optional>
+#include <set>
 #include <utility>
 #include <vector>
 
 #include "constants/annotation_common.h"
+#include "constants/annotation_flags.h"
 #include "core/fpdfapi/edit/cpdf_text_redactor.h"
 #include "core/fpdfapi/page/cpdf_annotcontext.h"
+#include "core/fpdfapi/page/cpdf_formobject.h"
+#include "core/fpdfapi/page/cpdf_occontext.h"
 #include "core/fpdfapi/page/cpdf_page.h"
 #include "core/fpdfapi/parser/cpdf_array.h"
 #include "core/fpdfapi/parser/cpdf_dictionary.h"
@@ -242,8 +246,9 @@ bool DetachWidgetFromAcroForm(CPDF_Document* doc,
     changed |= RemoveDictFromArray(kids.Get(), widget_dict);
   }
 
+  std::set<const CPDF_Dictionary*> visited;
   RetainPtr<CPDF_Dictionary> current = parent;
-  while (current) {
+  while (current && visited.insert(current.Get()).second) {
     RetainPtr<CPDF_Array> current_kids = current->GetMutableArrayFor("Kids");
     if (current_kids && !current_kids->IsEmpty()) {
       break;
@@ -349,6 +354,64 @@ void SortCandidatesByOriginalIndex(
                const RemovedAnnotCandidate& b) { return a.index < b.index; });
 }
 
+// Content-decoration annotations (Acrobat Bates numbers, watermarks, printer
+// marks) represent static page content rather than removable user markup. When
+// a redaction region intersects one, flatten its visible normal appearance
+// into page content before redacting so only the overlapping portion is
+// removed while adjacent text (e.g. a Bates prefix next to a redacted number)
+// is preserved, and the annotation dictionary itself is still removed.
+bool IsContentDecorationAnnot(const CPDF_Dictionary* annot_dict) {
+  if (!annot_dict) {
+    return false;
+  }
+  const ByteString subtype =
+      annot_dict->GetByteStringFor(pdfium::annotation::kSubtype);
+  return subtype == "BatesN" || subtype == "Watermark" ||
+         subtype == "PrinterMark";
+}
+
+RetainPtr<const CPDF_Stream> ResolveAnnotNormalAppearance(
+    CPDF_Document* doc,
+    const CPDF_Dictionary* annot_dict) {
+  if (!annot_dict) {
+    return nullptr;
+  }
+  const int flags = annot_dict->GetIntegerFor(pdfium::annotation::kF);
+  if ((flags & pdfium::annotation_flags::kHidden) ||
+      (flags & pdfium::annotation_flags::kNoView) ||
+      CPDF_Annot::IsHiddenByInvisibleFlag(annot_dict)) {
+    return nullptr;
+  }
+  if (doc) {
+    if (RetainPtr<const CPDF_Dictionary> oc = annot_dict->GetDictFor("OC")) {
+      auto oc_context =
+          pdfium::MakeRetain<CPDF_OCContext>(doc, CPDF_OCContext::kView);
+      if (!oc_context->CheckOCGDictVisible(oc.Get())) {
+        return nullptr;
+      }
+    }
+  }
+  RetainPtr<const CPDF_Dictionary> ap =
+      annot_dict->GetDictFor(pdfium::annotation::kAP);
+  if (!ap) {
+    return nullptr;
+  }
+  RetainPtr<const CPDF_Object> normal = ap->GetDirectObjectFor("N");
+  if (!normal) {
+    return nullptr;
+  }
+  if (const CPDF_Stream* stream = normal->AsStream()) {
+    return pdfium::WrapRetain(stream);
+  }
+  if (const CPDF_Dictionary* states = normal->AsDictionary()) {
+    const ByteString as = annot_dict->GetByteStringFor("AS");
+    if (!as.IsEmpty()) {
+      return states->GetStreamFor(as.AsStringView());
+    }
+  }
+  return nullptr;
+}
+
 // Resolve the overlay to flatten for one redact annotation: a pre-baked /RO
 // always wins (ISO 32000-2); without one (e.g. the file was marked by another
 // processor) the overlay is synthesized from the declarative entries. Returns
@@ -451,6 +514,15 @@ bool ApplyRedactionsCore(CPDF_Page* page,
   }
 
   // Annotations the regions touch go too; other REDACT annotations stay.
+  // Content-decoration annotations (BatesN, Watermark, PrinterMark) have their
+  // visible normal appearance flattened before redaction so only the redacted
+  // slice disappears while the annotation dictionary itself is still removed.
+  struct FlattenedAnnot {
+    RetainPtr<const CPDF_Stream> appearance;
+    CFX_FloatRect rect;
+    float alpha = 1.0f;
+  };
+  std::vector<FlattenedAnnot> flattened_annots;
   for (size_t i = 0; i < annots->size(); ++i) {
     RetainPtr<const CPDF_Dictionary> annot_dict =
         ToDictionary(annots->GetDirectObjectAt(i));
@@ -461,6 +533,25 @@ bool ApplyRedactionsCore(CPDF_Page* page,
       continue;
     }
     if (AnnotIntersectsAny(annot_dict.Get(), pdfium::span(all_regions))) {
+      if (IsContentDecorationAnnot(annot_dict.Get())) {
+        if (RetainPtr<const CPDF_Stream> appearance =
+                ResolveAnnotNormalAppearance(page->GetDocument(),
+                                             annot_dict.Get())) {
+          CFX_FloatRect annot_rect =
+              annot_dict->GetRectFor(pdfium::annotation::kRect);
+          annot_rect.Normalize();
+          if (!annot_rect.IsEmpty()) {
+            float alpha = 1.0f;
+            if (annot_dict->KeyExist("CA")) {
+              alpha = std::clamp(annot_dict->GetFloatFor("CA"), 0.0f, 1.0f);
+            }
+            if (alpha > 0.0f) {
+              flattened_annots.push_back(
+                  {std::move(appearance), annot_rect, alpha});
+            }
+          }
+        }
+      }
       AddRemovalCandidate(page, i, &removals);
     }
   }
@@ -468,11 +559,27 @@ bool ApplyRedactionsCore(CPDF_Page* page,
   AddPopupCascade(page, &removals);
   SortCandidatesByOriginalIndex(&removals);
 
+  std::vector<CPDF_FormObject*> appended_forms;
+  for (const FlattenedAnnot& item : flattened_annots) {
+    CPDF_FormObject* form_obj =
+        EpdfAppendFormXObjectToPage(page, item.appearance, item.rect);
+    if (form_obj) {
+      if (item.alpha < 1.0f) {
+        form_obj->mutable_general_state().SetFillAlpha(item.alpha);
+        form_obj->mutable_general_state().SetStrokeAlpha(item.alpha);
+      }
+      appended_forms.push_back(form_obj);
+    }
+  }
+
   const RedactResult redact_result = RedactTextInRegions(
       page, pdfium::span(all_regions),
       /*recurse_forms=*/true,
       /*draw_black_boxes=*/false);
   if (!redact_result.succeeded) {
+    for (CPDF_FormObject* form_obj : appended_forms) {
+      page->RemovePageObject(form_obj);
+    }
     return false;
   }
 

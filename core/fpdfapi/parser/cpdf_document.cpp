@@ -22,6 +22,7 @@
 #include "core/fpdfapi/parser/cpdf_read_validator.h"
 #include "core/fpdfapi/parser/cpdf_reference.h"
 #include "core/fpdfapi/parser/cpdf_stream.h"
+#include "core/fpdfapi/parser/object_tree_traversal_util.h"
 #include "core/fpdfapi/parser/cpdf_stream_acc.h"
 #include "core/fpdfapi/parser/fpdf_parser_utility.h"
 #include "core/fxcodec/jbig2/jbig2_document_context.h"
@@ -234,6 +235,14 @@ CPDF_Document::~CPDF_Document() {
   // seems to already do this for us, but the C++ standards seem to
   // indicate the opposite.
   extension_.reset();
+}
+
+const std::set<uint32_t>&
+CPDF_Document::GetCachedObjectsWithMultipleReferences() const {
+  if (!cached_multi_ref_objects_.has_value()) {
+    cached_multi_ref_objects_ = GetObjectsWithMultipleReferences(this);
+  }
+  return cached_multi_ref_objects_.value();
 }
 
 void CPDF_Document::AddDestructionObserver(DestructionObserverIface* observer) {

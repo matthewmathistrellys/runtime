@@ -243,12 +243,15 @@ CPDF_FontSubsetter::SubsetCandidate::~SubsetCandidate() = default;
 void CPDF_FontSubsetter::CollectSubsetCandidates(
     pdfium::span<const uint32_t> new_obj_nums) {
   for (int i = 0; i < doc_->GetPageCount(); ++i) {
-    RetainPtr<CPDF_Dictionary> page_dict = doc_->GetMutablePageDictionary(i);
+    RetainPtr<const CPDF_Dictionary> page_dict = doc_->GetPageDictionary(i);
     if (!page_dict) {
       continue;
     }
 
-    auto page = pdfium::MakeRetain<CPDF_Page>(doc_, std::move(page_dict));
+    // Parsing is read-only; avoid promoting untouched base pages in a layer.
+    auto page = pdfium::MakeRetain<CPDF_Page>(
+        doc_,
+        pdfium::WrapRetain(const_cast<CPDF_Dictionary*>(page_dict.Get())));
     page->ParseContent();
     CollectSubsetCandidatesFromPage(page, new_obj_nums);
   }
